@@ -32,6 +32,26 @@ def read_exe(pid: int) -> str | None:
         return None
 
 
+def read_tmux_session(pid: int) -> str | None:
+    """Read only the explicit NDC tmux-session marker from a process environment."""
+    try:
+        path = Path("/proc") / str(pid) / "environ"
+        with path.open("rb") as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            return None
+    except OSError:
+        return None
+
+    prefix = b"NDC_TMUX_SESSION="
+    for entry in raw.split(b"\0"):
+        if entry.startswith(prefix):
+            value = entry[len(prefix):]
+            if value and len(value) <= 256:
+                return value.decode("utf-8", "surrogateescape")
+    return None
+
+
 def children_index(inventory: list[dict]) -> dict[int, list[int]]:
     index: dict[int, list[int]] = {}
     for item in inventory:

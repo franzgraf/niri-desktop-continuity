@@ -13,6 +13,7 @@ from .launch_proc import descendants as descendants
 from .launch_proc import read_cmdline as read_cmdline
 from .launch_proc import read_cwd as read_cwd
 from .launch_proc import read_exe as read_exe
+from .launch_proc import read_tmux_session as read_tmux_session
 from .launch_sessions import AGENT_NAMES as AGENT_NAMES
 from .launch_sessions import agy_session as agy_session
 from .launch_sessions import claude_session as claude_session
@@ -422,7 +423,10 @@ def app_window_recipe(
 
 
 def window_recipes(
-    windows: list[dict], processes: list[dict], inventory: list[dict], titles: dict[int, str]
+    windows: list[dict],
+    processes: list[dict],
+    inventory: list[dict],
+    titles: dict[int, str],
 ) -> dict[int, dict]:
     """One recipe per window id. Titles are matched here and never stored."""
     by_pid = {item["pid"]: item for item in processes}
@@ -449,6 +453,43 @@ def window_recipes(
             recipe = app_window_recipe(cmdline, process.get("comm", ""), read_cwd(pid), inventory)
             for window in group:
                 recipes[window["id"]] = dict(recipe)
+            continue
+        tree = {pid, *descendants(pid, children_index(inventory))}
+        tmux_processes = [
+            item
+            for item in inventory
+            if item["pid"] in tree and item.get("comm") in {"tmux", "tmux: client"}
+        ]
+        matching_clients = [
+            (item["pid"], session_name)
+            for item in tmux_processes
+            if (session_name := read_tmux_session(item["pid"])) is not None
+        ]
+        if tmux_processes:
+            if len(group) == 1 and len(tmux_processes) == 1 and len(matching_clients) == 1:
+                _, session_name = matching_clients[0]
+                session = {
+                    "kind": "command",
+                    "argv": [
+                        "env",
+                        f"NDC_TMUX_SESSION={session_name}",
+                        "tmux",
+                        "attach-session",
+                        "-t",
+                        f"={session_name}",
+                    ],
+                    "cwd": None,
+                    "label": None,
+                }
+                recipes[group[0]["id"]] = terminal_recipe(cmdline, session)
+            else:
+                reason = (
+                    "tmux-client-unresolved"
+                    if not matching_clients
+                    else "tmux-client-window-ambiguous"
+                )
+                for window in group:
+                    recipes[window["id"]] = unknown_recipe(reason)
             continue
         sessions = terminal_sessions(pid, inventory)
         assigned: dict[int, dict] = {}

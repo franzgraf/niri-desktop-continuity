@@ -778,3 +778,130 @@ def test_autostart_units_are_ordered_and_opt_in(tmp_path, monkeypatch):
     assert autostart.status(runner=lambda *a, **k: None)["units"] == {
         name: "absent" for name in autostart.UNITS
     }
+
+
+# --- tmux tests -----------------------------------------------------------------------
+
+
+def test_tmux_client_recipe_attaches_to_exact_session(monkeypatch):
+    inventory = [
+        {"pid": 10, "ppid": 1, "comm": "ghostty"},
+        {"pid": 11, "ppid": 10, "comm": "tmux"},
+    ]
+    monkeypatch.setattr(launch, "read_cmdline", lambda pid: ["ghostty", "-e", "tmux", "new-session"])
+    monkeypatch.setattr(launch, "read_tmux_session", lambda pid: "1" if pid == 11 else None)
+
+    windows = [{"id": 1, "pid": 10, "app_id": "com.mitchellh.ghostty"}]
+    processes = [{"pid": 10, "comm": "ghostty"}]
+
+    recipes = launch.window_recipes(windows, processes, inventory, {})
+
+    assert recipes[1]["argv"] == [
+        "ghostty",
+        "-e",
+        "env",
+        "NDC_TMUX_SESSION=1",
+        "tmux",
+        "attach-session",
+        "-t",
+        "=1",
+    ]
+
+
+def test_tmux_client_without_marker_is_unknown(monkeypatch):
+    inventory = [
+        {"pid": 10, "ppid": 1, "comm": "ghostty"},
+        {"pid": 11, "ppid": 10, "comm": "tmux"},
+    ]
+    monkeypatch.setattr(launch, "read_cmdline", lambda pid: ["ghostty"])
+    monkeypatch.setattr(launch, "read_tmux_session", lambda pid: None)
+
+    windows = [{"id": 1, "pid": 10, "app_id": "com.mitchellh.ghostty"}]
+    processes = [{"pid": 10, "comm": "ghostty"}]
+
+    recipes = launch.window_recipes(windows, processes, inventory, {})
+
+    assert recipes[1] == launch.unknown_recipe("tmux-client-unresolved")
+
+
+def test_multiple_tmux_clients_are_unknown(monkeypatch):
+    inventory = [
+        {"pid": 10, "ppid": 1, "comm": "ghostty"},
+        {"pid": 11, "ppid": 10, "comm": "tmux"},
+        {"pid": 12, "ppid": 10, "comm": "tmux"},
+    ]
+    monkeypatch.setattr(launch, "read_cmdline", lambda pid: ["ghostty"])
+    monkeypatch.setattr(
+        launch, "read_tmux_session", lambda pid: {11: "1", 12: "2"}.get(pid)
+    )
+
+    windows = [{"id": 1, "pid": 10, "app_id": "com.mitchellh.ghostty"}]
+    processes = [{"pid": 10, "comm": "ghostty"}]
+
+    recipes = launch.window_recipes(windows, processes, inventory, {})
+
+    assert recipes[1] == launch.unknown_recipe("tmux-client-window-ambiguous")
+
+
+def test_read_tmux_session_reads_marker(tmp_path, monkeypatch):
+    from niri_desktop_continuity import launch_proc
+
+    proc = tmp_path / "1234"
+    proc.mkdir()
+    (proc / "environ").write_bytes(
+        b"HOME=/home/franz\0NDC_TMUX_SESSION=1\0PATH=/usr/bin\0"
+    )
+
+    real_path = launch_proc.Path
+
+    def fake_path(value):
+        if str(value) == "/proc":
+            return tmp_path
+        return real_path(value)
+
+    monkeypatch.setattr(launch_proc, "Path", fake_path)
+
+    assert launch_proc.read_tmux_session(1234) == "1"
+
+
+def test_read_tmux_session_returns_none_without_marker(tmp_path, monkeypatch):
+    from niri_desktop_continuity import launch_proc
+
+    proc = tmp_path / "1234"
+    proc.mkdir()
+    (proc / "environ").write_bytes(b"HOME=/home/franz\0PATH=/usr/bin\0")
+
+    real_path = launch_proc.Path
+
+    def fake_path(value):
+        if str(value) == "/proc":
+            return tmp_path
+        return real_path(value)
+
+    monkeypatch.setattr(launch_proc, "Path", fake_path)
+
+    assert launch_proc.read_tmux_session(1234) is None
+
+
+def test_multiple_ghostty_windows_for_same_process_are_unknown(monkeypatch):
+    inventory = [
+        {"pid": 10, "ppid": 1, "comm": "ghostty"},
+        {"pid": 11, "ppid": 10, "comm": "tmux"},
+    ]
+    monkeypatch.setattr(launch, "read_cmdline", lambda pid: ["ghostty"])
+    monkeypatch.setattr(launch, "read_tmux_session", lambda pid: "1")
+
+    # Two Niri windows associated with the same Ghostty process.
+    windows = [
+        {"id": 1, "pid": 10, "app_id": "com.mitchellh.ghostty"},
+        {"id": 2, "pid": 10, "app_id": "com.mitchellh.ghostty"},
+    ]
+    processes = [{"pid": 10, "comm": "ghostty"}]
+
+    recipes = launch.window_recipes(windows, processes, inventory, {})
+
+    expected = launch.unknown_recipe("tmux-client-window-ambiguous")
+    assert recipes == {
+        1: expected,
+        2: expected,
+    }
